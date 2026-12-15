@@ -26,6 +26,16 @@
 
 #include "exfat.h"
 
+/* Defined by the host device layer. A data write is any write that is not
+   the boot sector. The log records device offsets in call order. */
+extern int exfat_fail_data_pwrite;
+extern exfat_off_t exfat_pwrite_log[64];
+extern int exfat_pwrite_log_n;
+extern void exfat_pwrite_log_reset(void);
+
+static const char* image_path;
+static int did_unmount;
+
 static struct exfat ef;
 static int failures;
 
@@ -481,6 +491,180 @@ static void sc_freecount(void)
 	free(buf);
 }
 
+/* A fragmented file is flushed at its full size, then shrunk. The directory
+   entry on the medium must already record the new size before anything else
+   is flushed: the FAT chain is cut inside truncate. */
+static void sc_shrinkorder(void)
+{
+	size_t chunk = CLUSTER_SIZE(*ef.sb);
+	unsigned char* buf = malloc(chunk);
+	struct exfat_node* a;
+	struct exfat_node* b;
+	struct exfat_entry_meta2 meta;
+	le32_t next;
+	exfat_off_t fat_offset;
+
+	if (buf == NULL)
+		return;
+	fill_pattern(buf, chunk, 3);
+	a = create_file("/order-a.bin");
+	b = create_file("/order-b.bin");
+	CHECK(a != NULL && b != NULL, "create the two files");
+	if (a == NULL || b == NULL)
+	{
+		free(buf);
+		return;
+	}
+	CHECK(write_at(a, buf, chunk, 0) == 0, "write first cluster of a");
+	CHECK(write_at(b, buf, chunk, 0) == 0, "write b, so a cannot stay contiguous");
+	CHECK(write_at(a, buf, chunk, chunk) == 0, "grow a into a later cluster");
+	close_file(a);
+	close_file(b);
+
+	CHECK(exfat_lookup(&ef, &a, "/order-a.bin") == 0, "lookup a again");
+	if (a == NULL)
+	{
+		free(buf);
+		return;
+	}
+	CHECK(a->is_contiguous == false, "a is not contiguous");
+	CHECK(exfat_truncate(&ef, a, 100, true) == 0, "truncate a to 100");
+	CHECK(exfat_generic_pread(&ef, ef.root, &meta, sizeof(meta),
+			a->entry_offset + sizeof(struct exfat_entry)) ==
+			(ssize_t) sizeof(meta), "read the directory entry");
+	CHECK(le64_to_cpu(meta.size) == 100,
+			"directory entry already says 100, not the old size");
+	fat_offset = ((exfat_off_t) le32_to_cpu(ef.sb->fat_sector_start)
+			<< ef.sb->sector_bits) +
+			(exfat_off_t) a->start_cluster * sizeof(cluster_t);
+	CHECK(exfat_pread(ef.dev, &next, sizeof(next), fat_offset) ==
+			(ssize_t) sizeof(next), "read the FAT entry");
+	CHECK(le32_to_cpu(next) == EXFAT_CLUSTER_END,
+			"the FAT chain is already cut");
+	close_file(a);
+	free(buf);
+}
+
+/* Creating a file must write the allocation bitmap before the directory
+   entry that names the new cluster. */
+static void sc_writeorder(void)
+{
+	size_t chunk = CLUSTER_SIZE(*ef.sb);
+	unsigned char* buf = malloc(chunk);
+	struct exfat_node* node;
+	exfat_off_t bitmap;
+	exfat_off_t entry;
+	int bitmap_at = -1;
+	int entry_at = -1;
+	int i;
+
+	if (buf == NULL)
+		return;
+	fill_pattern(buf, chunk, 9);
+	node = create_file("/writeorder.bin");
+	CHECK(node != NULL, "create");
+	if (node == NULL)
+	{
+		free(buf);
+		return;
+	}
+	CHECK(write_at(node, buf, chunk, 0) == 0, "write one cluster");
+	bitmap = exfat_c2o(&ef, ef.cmap.start_cluster);
+	entry = exfat_c2o(&ef, ef.root->start_cluster) + node->entry_offset;
+	exfat_pwrite_log_reset();
+	close_file(node);
+	for (i = 0; i < exfat_pwrite_log_n; i++)
+	{
+		if (bitmap_at < 0 && exfat_pwrite_log[i] == bitmap)
+			bitmap_at = i;
+		if (entry_at < 0 && exfat_pwrite_log[i] == entry)
+			entry_at = i;
+	}
+	CHECK(bitmap_at >= 0, "bitmap was written");
+	CHECK(entry_at >= 0, "directory entry was written");
+	CHECK(bitmap_at < entry_at, "bitmap is written before the directory entry");
+	free(buf);
+}
+
+/* The last cluster of the heap is a valid cluster number. A used-sector
+   walk that stops at cluster_count never reports it. */
+static void sc_usedlast(void)
+{
+	cluster_t last = ef.cmap.size - 1 + EXFAT_FIRST_DATA_CLUSTER;
+	exfat_off_t sector = ((exfat_off_t)
+			(last - EXFAT_FIRST_DATA_CLUSTER) << ef.sb->spc_bits) +
+			le32_to_cpu(ef.sb->cluster_sector_start);
+	exfat_off_t a = 0;
+	exfat_off_t b = 0;
+	int covered = 0;
+
+	BMAP_SET(ef.cmap.chunk, ef.cmap.size - 1);
+	while (exfat_find_used_sectors(&ef, &a, &b) == 0)
+	{
+		if (a <= sector && sector <= b)
+			covered = 1;
+	}
+	BMAP_CLR(ef.cmap.chunk, ef.cmap.size - 1);
+	CHECK(covered, "the last cluster's sector is reported");
+}
+
+/* A bitmap write that fails must not be followed by a clean VolumeFlags. */
+static void sc_dirtyflag(void)
+{
+	FILE* image;
+	unsigned char flag[2];
+	uint32_t i;
+	int found = 0;
+
+	for (i = 0; i < ef.cmap.size; i++)
+	{
+		if (BMAP_GET(ef.cmap.chunk, i) == 0)
+		{
+			BMAP_SET(ef.cmap.chunk, i);
+			ef.cmap.dirty = true;
+			found = 1;
+			break;
+		}
+	}
+	CHECK(found, "a free cluster can be marked");
+	CHECK(exfat_soil_super_block(&ef) == 0, "VolumeDirty is set before the failure");
+	exfat_fail_data_pwrite = 1;
+	exfat_unmount(&ef);
+	exfat_fail_data_pwrite = 0;
+	did_unmount = 1;
+
+	image = fopen(image_path, "rb");
+	CHECK(image != NULL, "reopen the image");
+	if (image == NULL)
+		return;
+	CHECK(fseek(image, 0x6a, SEEK_SET) == 0, "seek to VolumeFlags");
+	CHECK(fread(flag, 1, 2, image) == 2, "read VolumeFlags");
+	fclose(image);
+	CHECK((flag[0] & EXFAT_STATE_MOUNTED) != 0,
+			"VolumeDirty stays set when the bitmap write fails");
+}
+
+/* One allocated cluster that no entry names. The checker must report it.
+   The harness expects exfatfsck to fail on this image. */
+static void sc_leak(void)
+{
+	uint32_t i;
+	int found = 0;
+
+	for (i = 0; i < ef.cmap.size; i++)
+	{
+		if (BMAP_GET(ef.cmap.chunk, i) == 0)
+		{
+			BMAP_SET(ef.cmap.chunk, i);
+			ef.cmap.dirty = true;
+			found = 1;
+			break;
+		}
+	}
+	CHECK(found, "a free cluster can be marked");
+	CHECK(exfat_flush(&ef) == 0, "the extra allocation reaches the medium");
+}
+
 /* ------------------------------------------------------------------ */
 
 static const struct
@@ -501,6 +685,11 @@ scenarios[] =
 	{ "names",    sc_names },
 	{ "fragment", sc_fragment },
 	{ "fill",     sc_fill },
+	{ "shrinkorder", sc_shrinkorder },
+	{ "writeorder",  sc_writeorder },
+	{ "usedlast",    sc_usedlast },
+	{ "dirtyflag",   sc_dirtyflag },
+	{ "leak",        sc_leak },
 };
 
 int main(int argc, char** argv)
@@ -518,6 +707,7 @@ int main(int argc, char** argv)
 		return 2;
 	}
 
+	image_path = argv[1];
 	if (exfat_mount(&ef, argv[1], "") != 0)
 	{
 		printf("cannot mount %s\n", argv[1]);
@@ -534,7 +724,8 @@ int main(int argc, char** argv)
 		}
 	}
 
-	exfat_unmount(&ef);
+	if (!did_unmount)
+		exfat_unmount(&ef);
 
 	if (!found)
 	{

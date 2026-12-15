@@ -361,10 +361,10 @@ error:
 	return -EIO;
 }
 
-static void finalize_super_block(struct exfat* ef)
+static int finalize_super_block(struct exfat* ef)
 {
 	if (ef->ro)
-		return;
+		return 0;
 
 	ef->sb->volume_state = cpu_to_le16(
 			le16_to_cpu(ef->sb->volume_state) & ~EXFAT_STATE_MOUNTED);
@@ -380,15 +380,22 @@ static void finalize_super_block(struct exfat* ef)
 		ef->sb->allocated_percent = ((total - free) * 100 + total / 2) / total;
 	}
 
-	commit_super_block(ef);	/* ignore return code */
+	return commit_super_block(ef);
 }
 
 void exfat_unmount(struct exfat* ef)
 {
-	exfat_flush_nodes(ef);	/* ignore return code */
-	exfat_flush(ef);		/* ignore return code */
+	int rc;
+
+	/* A failed flush must leave VolumeDirty set. Clearing it after the
+	   bitmap or a directory entry failed to reach the medium reports a
+	   clean volume that is not. */
+	rc = exfat_flush_nodes(ef);
+	if (rc == 0)
+		rc = exfat_flush(ef);
 	exfat_put_node(ef, ef->root);
 	exfat_reset_cache(ef);
-	finalize_super_block(ef);
+	if (rc == 0)
+		finalize_super_block(ef);
 	exfat_free(ef);			/* will close the descriptor */
 }

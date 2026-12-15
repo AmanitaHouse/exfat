@@ -419,7 +419,32 @@ int exfat_truncate(struct exfat* ef, struct exfat_node* node, uint64_t size,
 	if (c1 < c2)
 		rc = grow_file(ef, node, c1, c2 - c1);
 	else if (c1 > c2)
+	{
+		/* Write the smaller size before cutting the cluster chain. A stop
+		   between the two then leaves clusters nothing uses, which a checker
+		   can see, rather than an entry that points past the end of its
+		   chain. An empty file has no start cluster, so the entry written
+		   first must not keep one. The saved start is restored so
+		   shrink_file can still free that chain. */
+		const uint64_t old_size = node->size;
+		const uint64_t old_valid_size = node->valid_size;
+		const cluster_t old_start_cluster = node->start_cluster;
+
+		node->size = size;
+		node->valid_size = MIN(node->valid_size, size);
+		if (c2 == 0)
+			node->start_cluster = EXFAT_CLUSTER_FREE;
+		node->is_dirty = true;
+		rc = exfat_flush_node(ef, node);
+		node->start_cluster = old_start_cluster;
+		if (rc != 0)
+		{
+			node->size = old_size;
+			node->valid_size = old_valid_size;
+			return rc;
+		}
 		rc = shrink_file(ef, node, c1, c1 - c2);
+	}
 
 	if (rc != 0)
 		return rc;
@@ -470,7 +495,10 @@ uint32_t exfat_count_free_clusters(const struct exfat* ef)
 static int find_used_clusters(const struct exfat* ef,
 		cluster_t* a, cluster_t* b)
 {
-	const cluster_t end = le32_to_cpu(ef->sb->cluster_count);
+	/* Cluster numbers run from 2 to cluster_count + 1. Stopping at
+	   cluster_count itself skipped the last two clusters of the heap. */
+	const cluster_t end = le32_to_cpu(ef->sb->cluster_count) +
+			EXFAT_FIRST_DATA_CLUSTER;
 
 	/* find first used cluster */
 	for (*a = *b + 1; *a < end; (*a)++)
@@ -486,6 +514,8 @@ static int find_used_clusters(const struct exfat* ef,
 			(*b)--;
 			break;
 		}
+	if (*b >= end)
+		(*b) = end - 1;
 
 	return 0;
 }
