@@ -3,7 +3,7 @@
 
 CC      = gcc
 CFLAGS  = -std=c99 -Wall -O2 -D_XOPEN_SOURCE=500 -D_DEFAULT_SOURCE \
-          -D_FILE_OFFSET_BITS=64 -DVERSION=\"1.12\" -DEXFAT_HOSTTEST
+          -D_FILE_OFFSET_BITS=64 -DVERSION=\"1.13\" -DEXFAT_HOSTTEST
 LIBINC  = -I../libexfat
 MKFSINC = -I../libexfat -I../mkfs
 

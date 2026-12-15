@@ -23,15 +23,24 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+#include <sys/wait.h>
 
 #include "exfat.h"
 
 /* Defined by the host device layer. A data write is any write that is not
-   the boot sector. The log records device offsets in call order. */
+   the boot sector. The log records device offsets in call order.
+   A cut stops at a data write: exit mode dies before the write lands,
+   and failure mode rejects that write and every data write after it. */
 extern int exfat_fail_data_pwrite;
 extern exfat_off_t exfat_pwrite_log[64];
 extern int exfat_pwrite_log_n;
 extern void exfat_pwrite_log_reset(void);
+extern int exfat_pwrite_cut_at;
+extern int exfat_pwrite_cut_exit;
+extern int exfat_data_pwrite_count;
+extern void exfat_pwrite_cut_reset(void);
+extern int exfat_errors;
 
 static const char* image_path;
 static int did_unmount;
@@ -644,6 +653,401 @@ static void sc_dirtyflag(void)
 			"VolumeDirty stays set when the bitmap write fails");
 }
 
+/* A dirty node whose flush fails must not make unmount abort. The error
+   is reported and VolumeDirty stays set. */
+static void sc_dirtynode(void)
+{
+	size_t chunk = CLUSTER_SIZE(*ef.sb);
+	unsigned char* buf = calloc(1, chunk);
+	struct exfat_node* node;
+	FILE* image;
+	unsigned char flag[2];
+	int errors_before;
+
+	CHECK(buf != NULL, "buffer");
+	if (buf == NULL)
+		return;
+	node = create_file("/dirty-node.bin");
+	CHECK(node != NULL, "create");
+	if (node == NULL)
+	{
+		free(buf);
+		return;
+	}
+	CHECK(write_at(node, buf, chunk, 0) == 0, "write one cluster");
+	CHECK(node->is_dirty, "the node is still dirty");
+	CHECK(exfat_soil_super_block(&ef) == 0, "VolumeDirty is set");
+	errors_before = exfat_errors;
+	exfat_fail_data_pwrite = 1;
+	exfat_unmount(&ef);
+	exfat_fail_data_pwrite = 0;
+	did_unmount = 1;
+	free(buf);
+	CHECK(exfat_errors > errors_before, "the failed flush is reported");
+
+	image = fopen(image_path, "rb");
+	CHECK(image != NULL, "reopen the image");
+	if (image == NULL)
+		return;
+	CHECK(fseek(image, 0x6a, SEEK_SET) == 0, "seek to VolumeFlags");
+	CHECK(fread(flag, 1, 2, image) == 2, "read VolumeFlags");
+	fclose(image);
+	CHECK((flag[0] & EXFAT_STATE_MOUNTED) != 0,
+			"VolumeDirty stays set when a dirty node cannot be flushed");
+}
+
+/* Growing a directory writes the allocation bitmap before the new cluster. */
+static void sc_dirorder(void)
+{
+	char name[32];
+	int i;
+	int grew = 0;
+
+	for (i = 0; i < 80 && !grew; i++)
+	{
+		uint64_t before = ef.root->size;
+		cluster_t last = ef.root->start_cluster;
+		exfat_off_t bitmap;
+		exfat_off_t dirbyte;
+		int bitmap_at = -1;
+		int dir_at = -1;
+		int n;
+		uint32_t guard;
+
+		snprintf(name, sizeof(name), "/g%02d.bin", i);
+		exfat_pwrite_log_reset();
+		CHECK(exfat_mknod(&ef, name) == 0, "create %s", name);
+		if (ef.root->size <= before)
+			continue;
+		grew = 1;
+		if (ef.root->is_contiguous)
+		{
+			uint32_t count = (uint32_t) (ef.root->size /
+					CLUSTER_SIZE(*ef.sb));
+			if (count > 0)
+				last = ef.root->start_cluster + count - 1;
+		}
+		else
+		{
+			for (guard = 0; guard < ef.cmap.size; guard++)
+			{
+				cluster_t next = exfat_next_cluster(&ef, ef.root, last);
+				if (next == EXFAT_CLUSTER_END ||
+						CLUSTER_INVALID(*ef.sb, next))
+					break;
+				last = next;
+			}
+		}
+		bitmap = exfat_c2o(&ef, ef.cmap.start_cluster);
+		dirbyte = exfat_c2o(&ef, last);
+		for (n = 0; n < exfat_pwrite_log_n; n++)
+		{
+			if (bitmap_at < 0 && exfat_pwrite_log[n] == bitmap)
+				bitmap_at = n;
+			if (dir_at < 0 && exfat_pwrite_log[n] == dirbyte)
+				dir_at = n;
+		}
+		CHECK(bitmap_at >= 0, "growing a directory writes the bitmap");
+		CHECK(dir_at >= 0, "the new directory cluster is written");
+		CHECK(bitmap_at < dir_at,
+				"bitmap is written before the new directory cluster");
+	}
+	CHECK(grew, "the root directory grew");
+}
+
+/* ------------------------------------------------------------------ */
+/* interruption and persistent write failure                          */
+/* ------------------------------------------------------------------ */
+
+static char work_path[512];
+
+static int copy_file(const char* from, const char* to)
+{
+	FILE* in = fopen(from, "rb");
+	FILE* out;
+	char* buf;
+	size_t n;
+
+	if (in == NULL)
+		return -1;
+	out = fopen(to, "wb");
+	if (out == NULL)
+	{
+		fclose(in);
+		return -1;
+	}
+	buf = malloc(1024 * 1024);
+	if (buf == NULL)
+	{
+		fclose(in);
+		fclose(out);
+		return -1;
+	}
+	while ((n = fread(buf, 1, 1024 * 1024, in)) > 0)
+	{
+		if (fwrite(buf, 1, n, out) != n)
+		{
+			free(buf);
+			fclose(in);
+			fclose(out);
+			return -1;
+		}
+	}
+	free(buf);
+	fclose(in);
+	return fclose(out) == 0 ? 0 : -1;
+}
+
+static void child_must(int cond)
+{
+	if (!cond)
+		_exit(2);
+}
+
+static void child_write_op(void)
+{
+	struct exfat_node* node = NULL;
+	size_t chunk = CLUSTER_SIZE(*ef.sb);
+	unsigned char* buf = calloc(1, chunk);
+
+	child_must(buf != NULL);
+	if (exfat_mknod(&ef, "/persist.bin") == 0)
+		exfat_lookup(&ef, &node, "/persist.bin");
+	if (node != NULL)
+	{
+		(void) exfat_generic_pwrite(&ef, node, buf, chunk, 0);
+		(void) exfat_flush_node(&ef, node);
+		exfat_put_node(&ef, node);
+	}
+	free(buf);
+}
+
+static void child_shrink_setup(void)
+{
+	size_t chunk = CLUSTER_SIZE(*ef.sb);
+	unsigned char* buf = calloc(1, chunk);
+	struct exfat_node* a;
+	struct exfat_node* b;
+
+	child_must(buf != NULL);
+	child_must(exfat_mknod(&ef, "/order-a.bin") == 0);
+	child_must(exfat_lookup(&ef, &a, "/order-a.bin") == 0);
+	child_must(exfat_mknod(&ef, "/order-b.bin") == 0);
+	child_must(exfat_lookup(&ef, &b, "/order-b.bin") == 0);
+	child_must(exfat_generic_pwrite(&ef, a, buf, chunk, 0) == (ssize_t) chunk);
+	child_must(exfat_generic_pwrite(&ef, b, buf, chunk, 0) == (ssize_t) chunk);
+	child_must(exfat_generic_pwrite(&ef, a, buf, chunk, chunk) ==
+			(ssize_t) chunk);
+	child_must(exfat_flush_node(&ef, a) == 0);
+	child_must(exfat_flush_node(&ef, b) == 0);
+	exfat_put_node(&ef, a);
+	exfat_put_node(&ef, b);
+	free(buf);
+}
+
+static void child_shrink_op(void)
+{
+	struct exfat_node* a = NULL;
+
+	if (exfat_lookup(&ef, &a, "/order-a.bin") != 0)
+		return;
+	(void) exfat_truncate(&ef, a, 100, true);
+	(void) exfat_flush_node(&ef, a);
+	exfat_put_node(&ef, a);
+}
+
+static void child_body(int op, int cut_at, int exit_mode)
+{
+	exfat_fail_data_pwrite = 0;
+	exfat_pwrite_cut_at = 0;
+	exfat_pwrite_cut_exit = 0;
+	exfat_pwrite_cut_reset();
+	if (exfat_mount(&ef, work_path, "") != 0)
+		_exit(2);
+	if (exfat_soil_super_block(&ef) != 0)
+		_exit(2);
+	if (op == 1)
+		child_shrink_setup();
+	exfat_pwrite_cut_reset();
+	exfat_pwrite_cut_at = cut_at;
+	exfat_pwrite_cut_exit = exit_mode;
+	if (op == 0)
+		child_write_op();
+	else
+		child_shrink_op();
+	exfat_unmount(&ef);
+	if (cut_at == 0)
+		_exit(exfat_data_pwrite_count);
+	if (exfat_errors == 0)
+		_exit(4);
+	_exit(0);
+}
+
+static int run_child(int op, int cut_at, int exit_mode)
+{
+	pid_t pid;
+	int status;
+
+	fflush(stdout);
+	fflush(stderr);
+	pid = fork();
+	if (pid < 0)
+		return -1;
+	if (pid == 0)
+		child_body(op, cut_at, exit_mode);
+	if (waitpid(pid, &status, 0) < 0)
+		return -1;
+	return status;
+}
+
+/* The recorded size must not run past clusters the bitmap still calls
+   allocated. A longer chain is allowed: that is the window after the
+   directory entry and before the FAT cut. */
+static int entry_chain_covers_size(struct exfat* fs, struct exfat_node* node)
+{
+	uint64_t cluster_size = CLUSTER_SIZE(*fs->sb);
+	uint32_t need = 0;
+	uint32_t count = 0;
+	uint32_t limit = le32_to_cpu(fs->sb->cluster_count);
+	cluster_t c;
+
+	if (node->attrib & EXFAT_ATTRIB_DIR)
+		return 1;
+	if (node->size > 0)
+		need = (uint32_t) ((node->size + cluster_size - 1) / cluster_size);
+	if (node->start_cluster == EXFAT_CLUSTER_FREE)
+		return need == 0;
+	if (CLUSTER_INVALID(*fs->sb, node->start_cluster))
+		return 0;
+	c = node->start_cluster;
+	if (node->is_contiguous)
+	{
+		uint32_t i;
+		for (i = 0; i < need; i++)
+		{
+			if (CLUSTER_INVALID(*fs->sb, c))
+				return 0;
+			if (BMAP_GET(fs->cmap.chunk,
+					c - EXFAT_FIRST_DATA_CLUSTER) == 0)
+				return 0;
+			c++;
+		}
+		return 1;
+	}
+	while (count < limit)
+	{
+		if (c == EXFAT_CLUSTER_END)
+			break;
+		if (c == EXFAT_CLUSTER_FREE || CLUSTER_INVALID(*fs->sb, c))
+			return 0;
+		if (BMAP_GET(fs->cmap.chunk, c - EXFAT_FIRST_DATA_CLUSTER) == 0)
+			return 0;
+		count++;
+		if (need > 0 && count >= need)
+			return 1;
+		c = exfat_next_cluster(fs, node, c);
+	}
+	return count >= need;
+}
+
+static int inspect_image(const char* path, int* dirty, int* covers)
+{
+	struct exfat fs;
+	struct exfat_node* node;
+
+	if (exfat_mount(&fs, path, "ro") != 0)
+		return -1;
+	*dirty = (le16_to_cpu(fs.sb->volume_state) & EXFAT_STATE_MOUNTED) != 0;
+	*covers = 1;
+	for (node = fs.root->child; node != NULL; node = node->next)
+	{
+		if (!entry_chain_covers_size(&fs, node))
+			*covers = 0;
+	}
+	exfat_unmount(&fs);
+	return 0;
+}
+
+static void check_cut(int op, int cut, int exit_mode, int expect_status,
+		int expect_dirty)
+{
+	int status = run_child(op, cut, exit_mode);
+	int dirty = 0;
+	int covers = 0;
+	const char* mode = exit_mode ? "interrupt" : "fail";
+
+	CHECK(status >= 0, "fork");
+	if (status < 0)
+		return;
+	if (WIFSIGNALED(status))
+	{
+		CHECK(0, "%s op %d cut %d died on signal %d",
+				mode, op, cut, WTERMSIG(status));
+		return;
+	}
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == expect_status,
+			"%s op %d cut %d exit %d, expected %d",
+			mode, op, cut,
+			WIFEXITED(status) ? WEXITSTATUS(status) : -1, expect_status);
+	CHECK(inspect_image(work_path, &dirty, &covers) == 0,
+			"%s op %d cut %d remounts", mode, op, cut);
+	CHECK(covers, "%s op %d cut %d keeps the entry inside its chain",
+			mode, op, cut);
+	if (expect_dirty >= 0)
+		CHECK(dirty == expect_dirty,
+				"%s op %d cut %d VolumeDirty is %d, expected %d",
+				mode, op, cut, dirty, expect_dirty);
+}
+
+/* Every data-write boundary of a new file and of a shrink, by dying
+   before the write and by failing that write from then on. */
+static void sc_persist(void)
+{
+	char pristine[512];
+	int op;
+
+	snprintf(pristine, sizeof(pristine), "%s.pristine", image_path);
+	snprintf(work_path, sizeof(work_path), "%s.work", image_path);
+	CHECK(copy_file(image_path, pristine) == 0, "save a pristine image");
+	for (op = 0; op < 2; op++)
+	{
+		int status;
+		int n;
+		int cut;
+
+		CHECK(copy_file(pristine, work_path) == 0, "restore for calibration");
+		status = run_child(op, 0, 0);
+		CHECK(WIFEXITED(status), "calibration exits");
+		if (!WIFEXITED(status))
+			continue;
+		n = WEXITSTATUS(status);
+		CHECK(n > 0 && n < 70, "op %d performs %d data writes", op, n);
+		{
+			int dirty = 0;
+			int covers = 0;
+
+			CHECK(inspect_image(work_path, &dirty, &covers) == 0,
+					"calibration remounts");
+			CHECK(covers, "a completed op keeps the entry inside its chain");
+			CHECK(dirty == 0, "a completed unmount clears VolumeDirty");
+		}
+		if (n <= 0 || n >= 70)
+			continue;
+		for (cut = 1; cut <= n; cut++)
+		{
+			CHECK(copy_file(pristine, work_path) == 0, "restore");
+			check_cut(op, cut, 1, 75, 1);
+			CHECK(copy_file(pristine, work_path) == 0, "restore");
+			/* A failed write that unmount can still flush leaves a clean
+			   flag. A failed flush leaves VolumeDirty set. Either is
+			   reported; neither may abort or let a size run past its chain. */
+			check_cut(op, cut, 0, 0, -1);
+		}
+	}
+	remove(pristine);
+	remove(work_path);
+}
+
 /* One allocated cluster that no entry names. The checker must report it.
    The harness expects exfatfsck to fail on this image. */
 static void sc_leak(void)
@@ -689,6 +1093,9 @@ scenarios[] =
 	{ "writeorder",  sc_writeorder },
 	{ "usedlast",    sc_usedlast },
 	{ "dirtyflag",   sc_dirtyflag },
+	{ "dirtynode",   sc_dirtynode },
+	{ "dirorder",    sc_dirorder },
+	{ "persist",     sc_persist },
 	{ "leak",        sc_leak },
 };
 

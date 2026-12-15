@@ -420,12 +420,14 @@ int exfat_truncate(struct exfat* ef, struct exfat_node* node, uint64_t size,
 		rc = grow_file(ef, node, c1, c2 - c1);
 	else if (c1 > c2)
 	{
-		/* Write the smaller size before cutting the cluster chain. A stop
-		   between the two then leaves clusters nothing uses, which a checker
-		   can see, rather than an entry that points past the end of its
-		   chain. An empty file has no start cluster, so the entry written
-		   first must not keep one. The saved start is restored so
-		   shrink_file can still free that chain. */
+		/* The smaller size reaches the directory entry before any FAT link
+		   is removed. A stop before that entry keeps the old size and the
+		   old chain. A stop after the entry and before the cut leaves the
+		   extra clusters still chained, so the recorded size does not run
+		   past the chain. The bitmap of the freed clusters is written only
+		   after the cut. An empty file records no start cluster in that
+		   entry; the saved start is restored so shrink_file can still free
+		   the chain. */
 		const uint64_t old_size = node->size;
 		const uint64_t old_valid_size = node->valid_size;
 		const cluster_t old_start_cluster = node->start_cluster;
@@ -448,6 +450,17 @@ int exfat_truncate(struct exfat* ef, struct exfat_node* node, uint64_t size,
 
 	if (rc != 0)
 		return rc;
+
+	/* A directory's new cluster must be marked used before any byte of it
+	   is written. find_slot grows the directory with truncate and only then
+	   writes the entries, so the flush cannot wait for that later write.
+	   File data keeps the deferred bitmap write. */
+	if ((node->attrib & EXFAT_ATTRIB_DIR) && ef->cmap.dirty)
+	{
+		rc = exfat_flush(ef);
+		if (rc != 0)
+			return rc;
+	}
 
 	if (erase)
 	{

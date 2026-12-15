@@ -38,7 +38,7 @@ fi
 if [ $# -gt 0 ]; then
 	SCENARIOS="$*"
 else
-	SCENARIOS="small spanning grow shrink dirs rename delete names fragment fill freecount shrinkorder writeorder usedlast dirtyflag"
+	SCENARIOS="small spanning grow shrink dirs rename delete names fragment fill freecount shrinkorder writeorder usedlast dirtyflag dirtynode dirorder persist"
 fi
 
 echo

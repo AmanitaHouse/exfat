@@ -383,6 +383,20 @@ static int finalize_super_block(struct exfat* ef)
 	return commit_super_block(ef);
 }
 
+/* Drop in-memory dirty flags after a flush has already failed. The bytes
+   were not written; VolumeDirty on the medium is what records that.
+   exfat_reset_cache() treats a dirty node as an internal fault and does
+   not return, so teardown has to forget the flags before it frees the
+   cache. */
+static void forget_unwritten_nodes(struct exfat_node* node)
+{
+	struct exfat_node* child;
+
+	node->is_dirty = false;
+	for (child = node->child; child != NULL; child = child->next)
+		forget_unwritten_nodes(child);
+}
+
 void exfat_unmount(struct exfat* ef)
 {
 	int rc;
@@ -393,6 +407,11 @@ void exfat_unmount(struct exfat* ef)
 	rc = exfat_flush_nodes(ef);
 	if (rc == 0)
 		rc = exfat_flush(ef);
+	if (rc != 0)
+	{
+		exfat_error("unmount left dirty metadata unwritten");
+		forget_unwritten_nodes(ef->root);
+	}
 	exfat_put_node(ef, ef->root);
 	exfat_reset_cache(ef);
 	if (rc == 0)
